@@ -286,6 +286,28 @@ function buildPruningTable(size, moves, next) {
   }
   return tab;
 }
+// Breadth-first distances over (twist, flip) pairs, built with an inline loop
+// (the generic builder's per-neighbour callback is too slow for 4.48M states).
+function buildTwistFlip() {
+  const size = N_TWIST * N_FLIP;
+  const tab = new Uint8Array(size).fill(255);
+  tab[0] = 0;
+  const queue = new Int32Array(size);
+  let head = 0, tail = 0;
+  queue[tail++] = 0;
+  while (head < tail) {
+    const cur = queue[head++];
+    const d = tab[cur];
+    const twist = (cur / N_FLIP) | 0;
+    const flip = cur % N_FLIP;
+    const tBase = twist * 18, fBase = flip * 18;
+    for (let m = 0; m < 18; m++) {
+      const nxt = T.twist[tBase + m] * N_FLIP + T.flip[fBase + m];
+      if (tab[nxt] === 255) { tab[nxt] = d + 1; queue[tail++] = nxt; }
+    }
+  }
+  return tab;
+}
 function initTables() {
   if (T.ready) return;
   T.twist = buildMoveTable(N_TWIST, twistSet, twistGet);
@@ -296,6 +318,8 @@ function initTables() {
   const all18 = Array.from({ length: 18 }, (_, m) => m);
   // Phase 1: (twist or flip) x slice. The slice after a move depends only on
   // the slice before, so the table is entered with the slice's first order.
+  // Phase 1 uses a third pruning bound as well: the (twist, flip) distance.
+  T.twistFlip = buildTwistFlip();
   T.sliceTwist = buildPruningTable(N_SLICE * N_TWIST, all18, (i, m) => {
     const slice = i % N_SLICE;
     const twist = (i / N_SLICE) | 0;
@@ -322,6 +346,38 @@ function initTables() {
   T.ready = true;
 }
 
+// Scratch for allocation-free move ordering in phase 1: per-depth slices
+// (a child's recursion must not clobber its parent's candidate list).
+const ORD_LEVELS = 32;
+const OCD = new Int32Array(ORD_LEVELS * 18);       // child dist1 per candidate
+const OBUF = new Int32Array(ORD_LEVELS * 18 * 4);  // per candidate: m, cf, ct, cs
+const OCNT = new Int32Array(ORD_LEVELS * 14);      // counts per dist1 value
+const OPOS = new Int32Array(ORD_LEVELS * 18);      // candidate indices in order
+
+// Scratch edge/corner permutations for leaf replay (no allocation).
+const REP_EP = new Int32Array(12), REP_CP = new Int32Array(8);
+const REP_TMPE = new Int32Array(12), REP_TMPC = new Int32Array(8);
+let REP_ROOT_EP = null, REP_ROOT_CP = null;
+// Replay the phase-1 path over the root edge/corner permutations, in place.
+// Only ep/cp are needed at a leaf (urtodf, urftodlf, frtobr, parity all read
+// those); orientations are already known (flip/twist are 0 in the subgroup).
+function replayLeaf(path, d1) {
+  for (let i = 0; i < 12; i++) REP_EP[i] = REP_ROOT_EP[i];
+  for (let i = 0; i < 8; i++) REP_CP[i] = REP_ROOT_CP[i];
+  for (let d = 0; d < d1; d++) {
+    const m = path[d];
+    const f = (m / 3) | 0;
+    const n = (m % 3) + 1;
+    const me = BASIC[f].ep, mc = BASIC[f].cp;
+    for (let k = 0; k < n; k++) {
+      for (let j = 0; j < 12; j++) REP_TMPE[j] = REP_EP[j];
+      for (let j = 0; j < 12; j++) REP_EP[j] = REP_TMPE[me[j]];
+      for (let j = 0; j < 8; j++) REP_TMPC[j] = REP_CP[j];
+      for (let j = 0; j < 8; j++) REP_CP[j] = REP_TMPC[mc[j]];
+    }
+  }
+}
+
 // ---------------------------------------------------------------- the search
 // Shortest solution of `cube` found within `nodeBudget` search nodes.
 // Phase 1 (iterative deepening) reaches the subgroup <U,D,R2,F2,L2,B2>; for
@@ -330,6 +386,7 @@ function initTables() {
 // spent, so a bigger budget means shorter solutions. Returns move numbers.
 function solveCube(cube, nodeBudget) {
   initTables();
+  REP_ROOT_EP = cube.ep; REP_ROOT_CP = cube.cp;
   const flip0 = flipGet(cube);
   const twist0 = twistGet(cube);
   const slice0 = (frtobrGet(cube) / 24) | 0;
@@ -340,7 +397,7 @@ function solveCube(cube, nodeBudget) {
   let stop = false;
 
   const dist1 = (flip, twist, slice) =>
-    Math.max(T.sliceFlip[N_SLICE * flip + slice], T.sliceTwist[N_SLICE * twist + slice]);
+    Math.max(T.sliceFlip[N_SLICE * flip + slice], T.sliceTwist[N_SLICE * twist + slice], T.twistFlip[twist * N_FLIP + flip]);
   const dist2 = (urtodf, urftodlf, order, parity) =>
     Math.max(
       T.phase2edges[(N_URTODF * 0 + urtodf) * 48 + order * 2 + parity],
@@ -364,14 +421,15 @@ function solveCube(cube, nodeBudget) {
   }
 
   function startPhase2(d1) {
-    // The phase-2 coordinates of the cube after the phase-1 path, read off a
-    // fresh cube rather than merged from the phase-1 coordinates.
-    const after = applyMoves(cloneCube(cube), path.subarray(0, d1));
-    const urftodlf = urftodlfGet(after);
-    const urtodf = urtodfGet(after);
-    const frtobr = frtobrGet(after);
+    // The phase-2 coordinates of the cube after the phase-1 path, from an
+    // in-place replay of the path over the root edge/corner permutations.
+    replayLeaf(path, d1);
+    const probe = { ep: REP_EP, cp: REP_CP };
+    const urftodlf = urftodlfGet(probe);
+    const urtodf = urtodfGet(probe);
+    const frtobr = frtobrGet(probe);
     const order = frtobr % 24;
-    const parity = cornerParity(after);
+    const parity = cornerParity(probe);
     const last = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
     const d2min = dist2(urtodf, urftodlf, order, parity);
     for (let d2 = d2min; d1 + d2 < bestLen; d2++) {
@@ -384,30 +442,51 @@ function solveCube(cube, nodeBudget) {
     }
   }
 
-  function phase1(depth, togo, flip, twist, slice, last) {
+  // Phase 1 with move ordering: at each node, try the child moves in order of
+  // increasing resulting phase-1 distance, so the search dives toward the
+  // subgroup first and visits the best phase-1 leaves earliest within the
+  // node budget. Ordered by counting sort over the small distance values
+  // into per-depth scratch buffers: no allocation, no comparator calls.
+  // The child's distance is computed once and passed down.
+  function phase1(depth, togo, flip, twist, slice, last, d1val) {
     if (++spent > nodeBudget) { stop = true; return; }
     if (togo === 0) {
-      if (dist1(flip, twist, slice) === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
+      if (d1val === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
       return;
     }
-    if (dist1(flip, twist, slice) > togo) return;
+    if (d1val > togo) return;
     const next = NEXT1[last];
+    const base = depth * 18, base4 = depth * 18 * 4, cbase = depth * 14;
+    for (let c = 0; c < 14; c++) OCNT[cbase + c] = 0;
+    let nc = 0;
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
+      const cf = T.flip[flip * 18 + m], ct = T.twist[twist * 18 + m];
+      const cs = (T.frtobr[slice * 24 * 18 + m] / 24) | 0;
+      const cd = Math.max(T.sliceFlip[N_SLICE * cf + cs], T.sliceTwist[N_SLICE * ct + cs], T.twistFlip[ct * N_FLIP + cf]);
+      if (cd <= togo - 1) {
+        OBUF[base4 + nc * 4] = m; OBUF[base4 + nc * 4 + 1] = cf; OBUF[base4 + nc * 4 + 2] = ct; OBUF[base4 + nc * 4 + 3] = cs;
+        OCD[base + nc] = cd; OCNT[cbase + cd]++; nc++;
+      }
+    }
+    let acc = 0;
+    for (let c = 0; c < 14; c++) { const n = OCNT[cbase + c]; OCNT[cbase + c] = acc; acc += n; }
+    for (let k = 0; k < nc; k++) OPOS[base + OCNT[cbase + OCD[base + k]]++] = k;
+    for (let k = 0; k < nc; k++) {
+      const j = OPOS[base + k];
+      const m = OBUF[base4 + j * 4];
       path[depth] = m;
-      phase1(depth + 1, togo - 1,
-        T.flip[flip * 18 + m], T.twist[twist * 18 + m],
-        (T.frtobr[slice * 24 * 18 + m] / 24) | 0, (m / 3) | 0);
+      phase1(depth + 1, togo - 1, OBUF[base4 + j * 4 + 1], OBUF[base4 + j * 4 + 2], OBUF[base4 + j * 4 + 3], (m / 3) | 0, OCD[base + j]);
       if (stop) return;
     }
   }
 
-  for (let d1 = 0; d1 < bestLen && !stop; d1++) phase1(0, d1, flip0, twist0, slice0, 6);
+  for (let d1 = 0; d1 < bestLen && !stop; d1++) phase1(0, d1, flip0, twist0, slice0, 6, dist1(flip0, twist0, slice0));
   return best;
 }
 
 // ---------------------------------------------------------------- main
-const NODES_PER_CUBE = 35000000;
+const NODES_PER_CUBE = 5000000;
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 initTables();
